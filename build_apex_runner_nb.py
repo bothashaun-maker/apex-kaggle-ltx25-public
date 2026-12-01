@@ -147,7 +147,7 @@ private.
 """
 
 SETUP = r'''# --- 1. ComfyUI, the four node packs, FFmpeg -------------------------------------
-import os, sys, json, shutil, subprocess, time, hashlib, re
+import os, sys, json, shutil, subprocess, time, hashlib, re, tarfile, socket, urllib.error, urllib.request
 from pathlib import Path
 
 WORK = Path('/kaggle/working/apex-mv')
@@ -172,9 +172,102 @@ def run(cmd, cwd=None, check=True, env=None):
         raise SystemExit(f'Command failed ({result.returncode}): {" ".join(str(c) for c in cmd)}')
     return result
 
+
+# --- 0. Network preflight -------------------------------------------------------
+# Kaggle only gives a session outbound internet when the notebook setting
+# "Internet" is ON (and the account accepted the accelerated-internet terms).
+# With it OFF, every external host fails exactly like this:
+#     fatal: unable to access 'https://github.com/...': Could not resolve host: github.com
+# That is a session setting, not a code problem, so say so before wasting a clone.
+
+def probe(host):
+    """'ok', or the reason the host is unreachable."""
+    try:
+        socket.getaddrinfo(host, 443)
+    except OSError as error:
+        return f'DNS failed: {error}'
+    try:
+        urllib.request.urlopen(f'https://{host}/', timeout=15).close()
+        return 'ok'
+    except urllib.error.HTTPError:      # a status line means the TLS connection worked
+        return 'ok'
+    except Exception as error:
+        return f'HTTPS failed: {type(error).__name__}: {error}'
+
+
+print('network check', flush=True)
+results = {host: probe(host) for host in ('github.com', 'raw.githubusercontent.com',
+                                          'pypi.org', 'huggingface.co', 'cloudflare-dns.com')}
+for host, state in results.items():
+    print(f'  {host:26s} {state}', flush=True)
+print('  proxies from the environment:', {k: v for k, v in os.environ.items() if 'proxy' in k.lower()} or 'none', flush=True)
+
+offline = [host for host, state in results.items() if state != 'ok']
+if offline:
+    raise SystemExit(
+        '\n' + '=' * 74 +
+        '\nThis Kaggle session has no outbound internet, so nothing can be installed.\n'
+        + '\n'.join(f'  {host:26s} {results[host]}' for host in offline) +
+        '\n\nFix it in the notebook editor, then re-run this cell from the top:'
+        '\n  1. Settings panel (right side) -> Accelerator: GPU T4 x2'
+        '\n  2. Settings panel -> Internet: ON   (it defaults to Off)'
+        '\n  3. If it says "Provider integration required" or is greyed out: your Kaggle'
+        '\n     account must accept the accelerated-internet terms once, at'
+        '\n     kaggle.com -> Settings -> Accelerated Internet.'
+        '\n  4. A GPU + internet session draws from the weekly accelerated quota; if the'
+        '\n     banner says it is used up, wait for the weekly reset.'
+        '\n\nNothing was downloaded, so nothing is half-installed. After turning Internet'
+        '\non, run cell 1 again and it will continue from this point.\n' + '=' * 74)
+
+
+def fetch_github(owner_repo, ref, destination):
+    """Clone if git works, otherwise download the same commit as a tarball.
+
+    Kaggle resolves most hosts, but git's smart-HTTP path is not always allowed while a
+    plain HTTPS GET of codeload.github.com is, so the tarball is the fallback.
+    """
+    destination = Path(destination)
+    if destination.exists() and any(destination.iterdir()):
+        print('already present:', destination, flush=True)
+        return
+    clone = run(['git', 'clone', '--depth', '1', '--branch', ref,
+                 f'https://github.com/{owner_repo}.git', str(destination)], check=False)
+    if clone.returncode == 0 and destination.exists() and any(destination.iterdir()):
+        return
+    if destination.exists():
+        shutil.rmtree(destination)
+    for kind in ('refs/tags', 'refs/heads'):
+        url = f'https://codeload.github.com/{owner_repo}/tar.gz/{kind}/{ref}'
+        archive = WORK/f'{destination.name}.tar.gz'
+        try:
+            urllib.request.urlretrieve(url, archive)
+        except Exception as error:
+            reason = getattr(error, 'reason', None) or error
+            print(f'  {kind}: {type(error).__name__}: {reason}', flush=True)
+            continue
+        if not archive.exists() or archive.stat().st_size < 1024:
+            archive.unlink(missing_ok=True)
+            continue
+        extract = WORK/f'.x_{destination.name}'
+        extract.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive) as handle:
+            handle.extractall(extract, filter='data')
+        inner = [p for p in extract.iterdir() if p.is_dir()]
+        if len(inner) != 1:
+            shutil.rmtree(extract, ignore_errors=True)
+            archive.unlink(missing_ok=True)
+            continue
+        inner[0].rename(destination)
+        shutil.rmtree(extract, ignore_errors=True)
+        archive.unlink(missing_ok=True)
+        print(f'downloaded {owner_repo}@{ref} as a tarball -> {destination}', flush=True)
+        return
+    raise SystemExit(f'could not get {owner_repo}@{ref} by clone or tarball')
+
+
 if not COMFY.exists():
-    run(['git','clone','--depth','1','--branch',COMFY_VERSION,'https://github.com/comfyanonymous/ComfyUI.git',str(COMFY)])
-    print('Cloned ComfyUI', COMFY_VERSION, flush=True)
+    fetch_github('comfyanonymous/ComfyUI', COMFY_VERSION, COMFY)
+    print('got ComfyUI', COMFY_VERSION, flush=True)
 else:
     print('ComfyUI already present:', COMFY, flush=True)
 
@@ -184,10 +277,10 @@ print('torch:', run([sys.executable,'-c','import torch;print(torch.__version__, 
 nodes = COMFY/'custom_nodes'
 nodes.mkdir(parents=True, exist_ok=True)
 if not (nodes/'comfyui-apex-artist').exists():
-    run(['git','clone','--depth','1','--branch',APEX_VERSION,APEX_REPO,str(nodes/'comfyui-apex-artist')])
+    fetch_github('ApexArtist/comfyui-apex-artist', APEX_VERSION, nodes/'comfyui-apex-artist')
 for name, url, branch in PACKS:
     if not (nodes/name).exists():
-        run(['git','clone','--depth','1','--branch',branch,url,str(nodes/name)])
+        fetch_github(re.search(r'github\.com/([^/]+/[^/.]+)', url).group(1), branch, nodes/name)
 
 # Every pack needs its own dependencies. ComfyUI-LTXVideo imports colour-science at
 # load time (its HDR nodes), and one missing module kills the whole pack - which is

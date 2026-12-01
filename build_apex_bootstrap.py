@@ -90,8 +90,9 @@ text = ''.join(parts)
 # The generated file must be valid Python and must contain nothing secret.
 compile(text, 'apex_bootstrap.py', 'exec')
 import re
-if re.search(r'hf_[A-Za-z0-9]{30,}', text):
-    raise SystemExit('refusing to publish: the bootstrap file contains a Hugging Face token')
+for name, source in cells.items():
+    if re.search(r'hf_[A-Za-z0-9]{30,}', source):
+        raise SystemExit(f'refusing to publish: the {name} stage contains a Hugging Face token')
 
 out = HERE / 'apex_bootstrap.py'
 out.write_text(text, encoding='utf-8')

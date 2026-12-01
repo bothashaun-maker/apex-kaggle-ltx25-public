@@ -117,10 +117,19 @@ name) - the same method the working JJP H3 notebook uses:
   then keeps retrying in the background while ComfyUI stays up. The cell never dies on a
   tunnel failure - the server is still running on `127.0.0.1:8188` inside the session.
 
+## Installing without git
+
+Cell 1 clones the five repositories. If Kaggle allows HTTPS but not git's smart-HTTP
+path, the same pinned ref is downloaded as a tarball from `codeload.github.com` instead
+(verified for all five: ComfyUI `v0.43.1`, Apex `v2.6.6`, KJNodes `main`, PromptRelay
+`main`, LTXVideo `master`). An existing folder is reused, so re-running the cell does not
+re-download.
+
 ## Troubleshooting
 
 | symptom | cause | fix |
 | --- | --- | --- |
+| `fatal: unable to access 'https://github.com/...': Could not resolve host: github.com` | the Kaggle session has **Internet: Off** (it is Off by default), so no external host resolves | cell 1 now probes five hosts first and prints this diagnosis instead of failing inside git; turn Internet on in the Settings panel and re-run the cell |
 | `No dataset with manifest.json found` | the runner used to look for the manifest only in the top level of each attached folder | fixed: cell 2 now searches at any depth and downloads what is missing |
 | `The install is missing node types: LTXVImgToVideoConditionOnly` | ComfyUI-LTXVideo imports `colour` (colour-science) at load time, so the whole pack failed to import | fixed: cell 1 installs every pack's requirements; if it ever happens again the runner prints the import errors from `comfyui.log` |
 | `the folder is empty: Kaggle is still processing that Dataset` | the Dataset was attached before Kaggle finished processing it | wait for processing, or let cell 2 download the files |
